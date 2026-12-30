@@ -1,0 +1,6 @@
+fasta: tests/sim/ref/g.fa.gz
+gtf: tests/sim/ref/a.gtf
+refdir: tests/sim/built
+index_batch: 45M
+min_library: 500
+covariates: ""

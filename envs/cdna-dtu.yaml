@@ -1,0 +1,3 @@
+name: cdna-dtu
+channels: [conda-forge, bioconda]
+dependencies: [bioconductor-drimseq, bioconductor-stager, r-optparse]

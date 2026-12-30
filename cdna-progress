@@ -1,0 +1,5 @@
+#!/bin/sh
+# Usage: cdna-progress SAMPLESHEET -o OUTDIR [--watch 60]   (stage status; basecalling bar for pod5 inputs)
+H="$(cd "$(dirname "$0")" && pwd)"
+CONDA="${CONDA_EXE:-$HOME/miniforge3/bin/conda}"
+exec "$("$CONDA" info --base)/envs/cdna-core/bin/python" "$H/workflow/scripts/progress.py" "$@"

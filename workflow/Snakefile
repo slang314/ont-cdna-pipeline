@@ -1,0 +1,367 @@
+import sys, json
+from pathlib import Path
+ROOT = Path(workflow.basedir).parent
+S = ROOT / "workflow/scripts"
+sys.path.insert(0, str(S))
+import samplesheet
+
+sheet = samplesheet.load(config["samplesheet"])
+LIBS, SAMPLES = sheet["libraries"], sheet["samples"]
+def rp(p): return str(p if Path(p).is_absolute() else ROOT / p)
+# resolve the symlink: dorado finds its Metal library relative to its own path
+REF, DORADO = rp(config["refdir"]), str(Path(rp(config["dorado"])).resolve())
+FA, GTF = f"{REF}/genome.fa", f"{REF}/annotation.gtf"
+
+RUNS = sheet["runs"]                        # run -> pod5 folder (rows with a barcode)
+BCS = {}                                    # run -> barcodes used from it
+PARTS = {}                                  # library -> {part: (kind, file)}
+for lib, d in LIBS.items():
+    files = []
+    for r in d["runs"]:
+        if r["kind"] == "pod5_run":
+            BCS.setdefault(r["run"], []).append(r["barcode"])
+            files.append(("pod5_run", f"demux/{r['run']}/{r['barcode']}.bam"))
+        else:
+            files += [(r["kind"], f) for f in r["files"]]
+    PARTS[lib] = {str(i): x for i, x in enumerate(files)}
+def libs_of(s): return [l for l, d in LIBS.items() if d["sample"] == s]
+
+wildcard_constraints:
+    lib=r"[^/]+", sample=r"[^/]+", part=r"\d+", run=r"[^/]+"
+localrules: all, metadata, demux_summary
+
+rule all:
+    input:
+        "isoquant/done", "qc/read_funnel.tsv", "tables/isoform_presence.tsv",
+        "de_gene/status.tsv", "de_transcript/status.tsv", "dtu/status.tsv",
+        "data_vis/figures/index.html", "data_vis/figures_all_in_one.html", "data_vis/qc_report.html",
+        ["qc/demux.tsv"] if RUNS else [],
+        ["bambu/counts_transcript.txt"] if config["run_bambu"] else [],
+        expand("variants/{s}.allele_by_isoform.tsv", s=SAMPLES) if config["run_variants"] else [],
+
+rule metadata:
+    output: j="metadata/samples.json", t="metadata/samples.tsv"
+    run:
+        json.dump(SAMPLES, open(output.j, "w"), indent=1)
+        cols = ["condition"] + sheet["covariates"]
+        with open(output.t, "w") as f:
+            f.write("\t".join(["sample"] + cols) + "\n")
+            for s, m in SAMPLES.items(): f.write("\t".join([s] + [m[c] for c in cols]) + "\n")
+
+# ---------- reference ----------
+rule reference:
+    input: fa=rp(config["fasta"]), gtf=rp(config["gtf"])
+    output: fa=FA, fai=FA + ".fai", gtf=GTF, bed=f"{REF}/junctions.bed"
+    conda: "cdna-core"
+    shell: """
+        gzip -cdf {input.fa} > {output.fa}; samtools faidx {output.fa}
+        gzip -cdf {input.gtf} > {output.gtf}
+        paftools.js gff2bed {output.gtf} > {output.bed}"""
+
+rule index:
+    input: FA
+    output: f"{REF}/genome.splice.mmi"
+    params: I=config["index_batch"]
+    threads: config["threads"]["index"]
+    resources: mem_mb=40000
+    conda: "cdna-core"
+    shell: "minimap2 -x splice -I {params.I} -t {threads} -d {output} {input}"
+
+# ---------- reads ----------
+# An EMPTY CUDA_VISIBLE_DEVICES hides every GPU (dorado then falls back to CPU); a non-empty one is respected.
+UNHIDE = '[ "${CUDA_VISIBLE_DEVICES+set}" = set ] && [ -z "$CUDA_VISIBLE_DEVICES" ] && unset CUDA_VISIBLE_DEVICES'
+rule basecall:
+    input: lambda w: PARTS[w.lib][w.part][1]
+    output: protected("basecalled/{lib}.{part}.bam")
+    params: model=config["model"], b=config["dorado_batchsize"], d=DORADO, m=f"{ROOT}/tools/models", x=(f"-x {config['device']}" if config.get("device") else "")
+    threads: config["threads"]["basecall"]
+    resources: mem_mb=7000
+    log: "logs/basecall.{lib}.{part}.log"
+    shell: """
+        mkdir -p {params.m}; P={output}.partial; R=""
+        {UNHIDE}
+        if [ -s $P ]; then mv $P $P.prev; R="--resume-from $P.prev"; fi
+        {params.d} basecaller {params.model} {input} -r --no-trim --estimate-poly-a {params.x} \
+            -b {params.b} --models-directory {params.m} $R > $P 2> {log}
+        mv $P {output}; rm -f $P.prev"""
+
+# Barcoded runs (samplesheet rows with a barcode): basecall each pod5 folder ONCE with barcode
+# classification and in-line trimming. In-line trimming is what dorado documents for SQK-PCS114/PCB114
+# UMIs: it removes the primers, writes the UMI to RX and the strand to TS. Then split by barcode.
+rule basecall_run:
+    input: lambda w: RUNS[w.run]
+    output: protected("basecalled_runs/{run}.bam")
+    params: model=config["model"], b=config["dorado_batchsize"], d=DORADO, m=f"{ROOT}/tools/models", kit=config["kit"], x=(f"-x {config['device']}" if config.get("device") else "")
+    threads: config["threads"]["basecall"]
+    resources: mem_mb=7000
+    log: "logs/basecall.{run}.log"
+    shell: """
+        mkdir -p {params.m}; P={output}.partial; R=""
+        {UNHIDE}
+        if [ -s $P ]; then mv $P $P.prev; R="--resume-from $P.prev"; fi
+        {params.d} basecaller {params.model} {input} -r --kit-name {params.kit} --trim all --estimate-poly-a {params.x} \
+            -b {params.b} --models-directory {params.m} $R > $P 2> {log}
+        mv $P {output}; rm -f $P.prev"""
+
+rule split_run:
+    input: "basecalled_runs/{run}.bam"
+    output: "demux/{run}.counts.tsv"
+    params: bcs=lambda w: " ".join(BCS[w.run])
+    resources: mem_mb=2000
+    conda: "cdna-core"
+    log: "logs/split.{run}.log"
+    shell: "python {S}/split_barcodes.py --bam {input} --barcodes {params.bcs} --outdir demux/{wildcards.run} --counts {output} > {log} 2>&1"
+
+rule demux_summary:
+    input: expand("demux/{run}.counts.tsv", run=RUNS)
+    output: "qc/demux.tsv"
+    run:
+        with open(output[0], "w") as f:
+            f.write("run\tpod5_folder\tbarcode\treads\tfraction\tin_samplesheet\n")
+            for r, p in zip(RUNS, input):
+                for line in list(open(p))[1:]:
+                    f.write(f"{r}\t{RUNS[r]}\t{line}")
+
+def trim_src(w):
+    kind, f = PARTS[w.lib][w.part]
+    return f"basecalled/{w.lib}.{w.part}.bam" if kind == "pod5" else f
+
+def trim_in(w):
+    kind, f = PARTS[w.lib][w.part]
+    return f"demux/{f.split('/')[1]}.counts.tsv" if kind == "pod5_run" else trim_src(w)
+
+rule trim:
+    input: trim_in
+    output: "trimmed/{lib}.{part}.bam"
+    params: d=DORADO, kit=config["kit"], src=trim_src
+    threads: config["threads"]["trim"]
+    conda: "cdna-core"
+    log: "logs/trim.{lib}.{part}.log"
+    shell: "python {S}/ensure_trimmed.py {params.src} {output} {params.d} {params.kit} {threads} 2> {log}"
+
+rule orient:
+    input: lambda w: [f"trimmed/{w.lib}.{p}.bam" for p in PARTS[w.lib]]
+    output: fq="fastq/{lib}.fastq.gz", js="qc/{lib}.orient.json"
+    conda: "cdna-core"
+    shell: "python {S}/orient_reads.py --bams {input} --fastq {output.fq} --stats {output.js} --min-q {config[min_q]} --min-len {config[min_len]}"
+
+rule align:
+    input: fq="fastq/{lib}.fastq.gz", mmi=f"{REF}/genome.splice.mmi", bed=f"{REF}/junctions.bed"
+    output: bam="aligned/{lib}.bam", bai="aligned/{lib}.bam.bai"
+    threads: config["threads"]["align"]
+    resources: mem_mb=30000
+    conda: "cdna-core"
+    log: "logs/align.{lib}.log"
+    shell: """
+        minimap2 -ax splice -uf -y --secondary=no --cap-sw-mem={config[cap_sw_mem]} --junc-bed {input.bed} -t {threads} -K 100M \
+            --split-prefix aligned/{wildcards.lib}.split {input.mmi} {input.fq} 2> {log} \
+          | samtools sort -m 2G -@ 4 -T aligned/{wildcards.lib}.tmp -o {output.bam} -
+        samtools index {output.bam}"""
+
+rule assign_gene:
+    input: bam="aligned/{lib}.bam", gtf=GTF
+    output: core="assigned/{lib}.bam.featureCounts", summ="assigned/{lib}.txt.summary"
+    resources: mem_mb=3000
+    conda: "cdna-core"
+    shell: """
+        featureCounts -L -s 1 --primary -O --largestOverlap -t exon -g gene_id -a {input.gtf} \
+            -R CORE --Rpath assigned -o assigned/{wildcards.lib}.txt {input.bam} 2> logs/fc.{wildcards.lib}.log"""
+
+rule dedup:
+    input: bam="aligned/{lib}.bam", core="assigned/{lib}.bam.featureCounts"
+    output: bam="dedup/{lib}.bam", js="qc/{lib}.dedup.json"
+    threads: config["threads"]["dedup"]
+    resources: mem_mb=16000
+    conda: "cdna-core"
+    shell: "python {S}/dedup.py --bam {input.bam} --assignments {input.core} --out {output.bam} --stats {output.js} --threshold {config[umi_threshold]} --missing-umi {config[missing_umi]} --threads {threads}"
+
+rule pool_sample:
+    input: lambda w: [f"dedup/{l}.bam" for l in libs_of(w.sample)]
+    output: "samples/{sample}.bam", "samples/{sample}.bam.bai"
+    conda: "cdna-core"
+    shell: "samtools merge -f -o {output[0]} {input}; samtools index {output[0]}"
+
+rule funnel:
+    input: expand("qc/{l}.orient.json", l=LIBS), expand("qc/{l}.dedup.json", l=LIBS)
+    output: "qc/read_funnel.tsv"
+    run:
+        with open(output[0], "w") as f:
+            cols = ["input","low_quality","too_short","no_primers_unoriented","kept","with_umi"]
+            c2 = ["primary_mapped","no_gene","no_umi","unique_molecules","duplication_rate"]
+            f.write("\t".join(["library","sample"] + cols + c2) + "\n")
+            for l in LIBS:
+                a, b = json.load(open(f"qc/{l}.orient.json")), json.load(open(f"qc/{l}.dedup.json"))
+                f.write("\t".join(map(str, [l, LIBS[l]["sample"]] + [a.get(c, 0) for c in cols] + [b.get(c, 0) for c in c2])) + "\n")
+
+# ---------- isoforms ----------
+# Snakemake puts its own env (cdna-core) first on PATH, ahead of the rule's conda env, so
+# `#!/usr/bin/env python3` tools would pick up the wrong interpreter. Put the rule's env first.
+ENVFIRST = 'export PATH="$CONDA_PREFIX/bin:$PATH"; '
+SB = expand("samples/{s}.bam", s=SAMPLES)
+rule isoquant:
+    input: bams=SB, fa=FA, gtf=GTF
+    output: touch("isoquant/done")
+    threads: config["threads"]["isoquant"]
+    resources: mem_mb=40000
+    conda: "cdna-isoquant"
+    params: labels=" ".join(SAMPLES)
+    log: "logs/isoquant.log"
+    shell: ENVFIRST + """
+        $(command -v isoquant.py || command -v isoquant) --reference {input.fa} --genedb {input.gtf} --complete_genedb --bam {input.bams} \
+            --labels {params.labels} --data_type nanopore --stranded forward --prefix cdna \
+            --sqanti_output --large_output read_assignments read2transcripts \
+            --threads {threads} -o isoquant --force > {log} 2>&1"""
+
+rule bambu:
+    input: bams=SB, fa=FA, gtf=GTF
+    output: "bambu/counts_transcript.txt", "bambu/counts_gene.txt", "bambu/extended_annotations.gtf"
+    threads: config["threads"]["bambu"]
+    resources: mem_mb=40000
+    conda: "cdna-bambu"
+    params: b=",".join(SB), l=",".join(SAMPLES), lm="TRUE" if config["bambu_low_memory"] else "FALSE"
+    log: "logs/bambu.log"
+    shell: ENVFIRST + "Rscript {S}/run_bambu.R --bams {params.b} --labels {params.l} --gtf {input.gtf} --fasta {input.fa} --outdir bambu --rcdir bambu/rc --threads {threads} --low_memory {params.lm} > {log} 2>&1"
+
+# ---------- count tables, DE, DTU ----------
+rule tables:
+    input: "isoquant/done", gtf=GTF
+    output: "tables/gene_counts.tsv", "tables/transcript_counts.tsv", "tables/transcript_counts_dtu.tsv",
+            "tables/gene_counts_annotated.tsv", "tables/isoform_presence.tsv"
+    resources: mem_mb=2000
+    conda: "cdna-core"
+    log: "logs/tables.log"
+    shell: "python {S}/make_tables.py --isoquant isoquant/cdna --gtf {input.gtf} --outdir tables --min-count {config[isoform_min_count]} > {log} 2>&1"
+
+# Every pair of conditions is tested; with fewer than 2 usable conditions, status.tsv says why and the rule succeeds.
+rule de:
+    input: c="tables/{level}_counts.tsv", m="metadata/samples.json"
+    output: "de_{level}/status.tsv"
+    wildcard_constraints: level="gene|transcript"
+    resources: mem_mb=3000
+    conda: "cdna-core"
+    log: "logs/de_{level}.log"
+    shell: """
+        python {S}/run_de.py --counts {input.c} --samples {input.m} --outdir de_{wildcards.level} \
+            --covariates '{config[covariates]}' --min-reps {config[min_reps]} --min-library {config[min_library]} \
+            --alpha {config[alpha]} > {log} 2>&1"""
+
+rule dtu:
+    input: c="tables/transcript_counts_dtu.tsv", m="metadata/samples.tsv"
+    output: "dtu/status.tsv"
+    resources: mem_mb=3000
+    conda: "cdna-dtu"
+    log: "logs/dtu.log"
+    shell: ENVFIRST + "Rscript {S}/run_dtu.R --counts {input.c} --samples {input.m} --outdir dtu --min_reps {config[min_reps]} --alpha {config[alpha]} > {log} 2>&1"
+
+# ---------- RNA variants (no matched DNA: not classified as germline/somatic) ----------
+rule longcallr:
+    input: bam="samples/{sample}.bam", fa=FA, gtf=GTF
+    output: "variants/{sample}.vcf"
+    threads: config["threads"]["longcallr"]
+    resources: mem_mb=16000
+    conda: "cdna-variants"
+    log: "logs/longcallr.{sample}.log"
+    shell: ENVFIRST + """
+        longcallR -b {input.bam} -f {input.fa} -a {input.gtf} -o variants/{wildcards.sample} -p ont-cdna -t {threads} \
+            --min-read-length {config[variant_min_read_len]} --min-depth {config[variant_min_depth]} --no-bam-output > {log} 2>&1"""
+
+rule allele_by_isoform:
+    input: vcf="variants/{sample}.vcf", bam="samples/{sample}.bam", iq="isoquant/done"
+    output: "variants/{sample}.allele_by_isoform.tsv"
+    resources: mem_mb=2000
+    conda: "cdna-core"
+    log: "logs/allele_by_isoform.{sample}.log"
+    shell: """
+        python {S}/allele_by_isoform.py --vcf {input.vcf} --bam {input.bam} --sample {wildcards.sample} \
+            --assignments isoquant/cdna/cdna.read_assignments.tsv.gz --out {output} > {log} 2>&1"""
+
+# ---------- figures: data_vis/ (copies of key outputs + QC report + plotly figures) ----------
+TITLE = config.get("report_title") or Path(config["samplesheet"]).parent.name
+rule qc_data:
+    input: "qc/read_funnel.tsv", SB, "isoquant/done", gtf=GTF
+    output: "report/qc_data.json"
+    resources: mem_mb=2000
+    conda: "cdna-core"
+    log: "logs/qc_data.log"
+    shell: "python {S}/qc_data.py --results . --gtf {input.gtf} --out {output} > {log} 2>&1"
+
+rule bambu_novel:
+    input: gtf_ext="bambu/extended_annotations.gtf", counts="bambu/counts_transcript.txt", gtf=GTF
+    output: gtf="bambu/novel_transcripts.gtf", tsv="bambu/novel_transcripts.tsv"
+    resources: mem_mb=2000
+    conda: "cdna-core"
+    log: "logs/bambu_novel.log"
+    shell: "python {S}/bambu_novel.py --extended-gtf {input.gtf_ext} --counts {input.counts} --gtf {input.gtf} --out-gtf {output.gtf} --out-tsv {output.tsv} > {log} 2>&1"
+
+# Everything that exists gets copied and plotted; re-runs whenever DE/DTU/variant results change.
+# Detection depends on depth: subsample every sample to the same number of unique molecules (repeated draws).
+rule equal_depth:
+    input: bams=SB, iq="isoquant/done", pres="tables/isoform_presence.tsv"
+    output: p="tables/isoform_presence_equal_depth.tsv", s="tables/equal_depth_summary.tsv"
+    params: labels=" ".join(SAMPLES)
+    resources: mem_mb=3000
+    conda: "cdna-core"
+    log: "logs/equal_depth.log"
+    shell: """
+        python {S}/equal_depth.py --bams {input.bams} --labels {params.labels} --isoquant isoquant/cdna             --presence {input.pres} --target {config[equal_depth]} --min-library {config[min_library]}             --min-count {config[isoform_min_count]} --reps {config[equal_depth_reps]}             --out-presence {output.p} --out-summary {output.s} > {log} 2>&1"""
+
+rule genebody_bed:
+    input: c="tables/gene_counts.tsv", gtf=GTF
+    output: "genebody/transcripts.bed"
+    conda: "cdna-core"
+    log: "logs/genebody_bed.log"
+    shell: "python {S}/genebody_bed.py --gtf {input.gtf} --gene-counts {input.c} --min-count {config[genebody_min_count]} --out {output} > {log} 2>&1"
+
+rule genebody:
+    input: bam="samples/{sample}.bam", bed="genebody/transcripts.bed"
+    output: "genebody/{sample}.geneBodyCoverage.txt"
+    resources: mem_mb=1500
+    conda: "cdna-rseqc"
+    log: "logs/genebody.{sample}.log"
+    shell: ENVFIRST + "geneBody_coverage.py -i {input.bam} -r {input.bed} -o genebody/{wildcards.sample} --skip-plot > {log} 2>&1"
+
+rule genebody_table:
+    input: f=expand("genebody/{s}.geneBodyCoverage.txt", s=SAMPLES), bed="genebody/transcripts.bed"
+    output: "tables/gene_body_coverage.tsv"
+    conda: "cdna-core"
+    shell: "python {S}/genebody_table.py --files {input.f} --bed {input.bed} --out {output}"
+
+# Figures are redrawn at each stage below as their data arrives, so early ones (read fates) appear
+# without waiting for the whole pipeline. Stages run one after another: only one writes data_vis/ at a time.
+VIS = """(python {S}/make_data_vis.py --out data_vis --title '{params.title}'
+         if [ -f data_vis/qc/qc_data.json ]; then
+           python {S}/qc_report.py --data data_vis/qc/qc_data.json --out data_vis/qc_report.html --title '{params.title} QC report'
+         fi
+         python {S}/vis_plotly.py data_vis --title '{params.title} figures') > {log} 2>&1"""
+VIS_STAGES = [
+    ("reads", ["qc/read_funnel.tsv"]),
+    ("expression", ["report/qc_data.json", "isoquant/done", "tables/isoform_presence.tsv"]),
+    ("coverage", ["tables/gene_body_coverage.tsv", "tables/equal_depth_summary.tsv"]),
+] + ([("bambu", ["bambu/novel_transcripts.tsv"])] if config["run_bambu"] else [])
+STAGE = {n: f"data_vis/.stage_{i + 1}_{n}" for i, (n, _) in enumerate(VIS_STAGES)}
+LAST_STAGE = STAGE[VIS_STAGES[-1][0]]
+
+rule vis_stage:
+    input: lambda w: [STAGE[p] for p, _ in VIS_STAGES[:[n for n, _ in VIS_STAGES].index(w.stage)][-1:]] + dict(VIS_STAGES)[w.stage]
+    output: touch("data_vis/.stage_{i}_{stage}")
+    wildcard_constraints: i=r"\d+", stage="|".join(n for n, _ in VIS_STAGES)
+    params: title=TITLE
+    resources: mem_mb=2000
+    conda: "cdna-core"
+    log: "logs/data_vis.{i}_{stage}.log"
+    shell: VIS
+
+rule data_vis:
+    input:
+        "qc/read_funnel.tsv", "report/qc_data.json", "isoquant/done", "tables/isoform_presence.tsv",
+        "tables/equal_depth_summary.tsv", "tables/gene_body_coverage.tsv",
+        "de_gene/status.tsv", "de_transcript/status.tsv", "dtu/status.tsv",
+        ["bambu/novel_transcripts.tsv"] if config["run_bambu"] else [],
+        expand("variants/{s}.allele_by_isoform.tsv", s=SAMPLES) if config["run_variants"] else [],
+        LAST_STAGE,
+    output: "data_vis/README.txt", "data_vis/qc_report.html", "data_vis/figures/index.html", "data_vis/figures_all_in_one.html"
+    params: title=TITLE
+    resources: mem_mb=2000
+    conda: "cdna-core"
+    log: "logs/data_vis.log"
+    shell: VIS

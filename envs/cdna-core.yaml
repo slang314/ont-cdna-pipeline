@@ -1,0 +1,3 @@
+name: cdna-core
+channels: [conda-forge, bioconda]
+dependencies: [python=3.12, snakemake-minimal=9, minimap2, samtools, subread, pysam, umi_tools, rapidfuzz, pod5, pydeseq2, gffcompare, gffread, matplotlib-base, pandas, plotly, pytest, multiqc]

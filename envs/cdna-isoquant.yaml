@@ -1,0 +1,3 @@
+name: cdna-isoquant
+channels: [conda-forge, bioconda]
+dependencies: ["isoquant=3.13.1", samtools]   # validated version; v4 changed the CLI and outputs

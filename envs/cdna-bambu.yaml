@@ -1,0 +1,3 @@
+name: cdna-bambu
+channels: [conda-forge, bioconda]
+dependencies: [bioconductor-bambu, r-optparse, bioconductor-biocfilecache]

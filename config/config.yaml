@@ -1,0 +1,42 @@
+# Defaults for a Linux workstation with ~20 cores, 128 GB RAM and an NVIDIA GPU.
+# Set fasta, gtf and refdir to your own paths before the first run.
+# Override with --config my.yaml or --set key=value
+fasta: /path/to/references/GRCh38.primary_assembly.genome.fa.gz
+gtf: /path/to/references/gencode.v50.annotation.gtf.gz
+refdir: /path/to/references/built   # decompressed genome + minimap2 index; built once, reused by every run
+kit: SQK-PCB114-24           # barcode kit; dorado extracts UMIs (RX) only for PCS114 / PCB114
+model: hac@v5.2.0            # used for ALL pod5 input; keep one model per project. On an NVIDIA GPU, sup is affordable
+dorado: tools/dorado         # installed by setup.sh (pipeline's own copy, v2.2.0)
+device: cuda:0               # dorado -x: first NVIDIA GPU
+dorado_batchsize: 0          # 0 = auto; try 32-96 if basecalling runs out of memory
+min_q: 10
+min_len: 100
+index_batch: 16G             # whole genome in one index part (best alignments; ~30 GB RAM to build)
+cap_sw_mem: 100m             # minimap2 default. Do NOT use minimap2 -s/-m to save RAM: they discard short EV reads
+umi_threshold: 2             # Levenshtein distance
+missing_umi: drop            # drop | keep (keep = reads that cannot be deduplicated)
+run_bambu: true
+bambu_low_memory: false      # true only on machines with < 32 GB RAM (much slower)
+run_variants: true
+variant_min_read_len: 200    # longcallR default is 500; too long for EV RNA
+variant_min_depth: 10        # in UNIQUE MOLECULES, because calling runs after dedup
+isoform_min_count: 2         # molecules for an isoform to count as present in a sample (isoform_presence.tsv)
+equal_depth: 0                # molecules per sample for equal-depth detection; 0 = smallest sample >= min_library
+equal_depth_reps: 10          # random subsampling draws
+genebody_min_count: 10        # molecules (summed over samples) for a gene's canonical transcript to enter gene body coverage
+covariates: ""               # samplesheet columns for the DE design, e.g. "batch,sex"
+min_reps: 3                  # biological samples per condition
+min_library: 10000           # assigned molecules for a sample to enter DE
+alpha: 0.05
+report_title: ""             # title on figures; blank = name of the samplesheet's folder
+
+# CPU threads per step. Leave a few cores free when basecalling runs at the same time.
+threads:
+  basecall: 4                # dorado works on the GPU; these feed it
+  trim: 6
+  index: 16
+  align: 12
+  dedup: 6
+  isoquant: 12
+  bambu: 8
+  longcallr: 8
