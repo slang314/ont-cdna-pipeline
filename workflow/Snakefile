@@ -245,6 +245,20 @@ rule de:
             --covariates '{config[covariates]}' --min-reps {config[min_reps]} --min-library {config[min_library]} \
             --alpha {config[alpha]} > {log} 2>&1"""
 
+# Names, isoform status and figures for the DE tables. The HGNC name list is downloaded once into refdir.
+rule de_report:
+    input: "de_{level}/status.tsv", "de_gene/status.tsv", "tables/gene_counts_annotated.tsv",
+           "tables/isoform_presence.tsv", m="metadata/samples.json"
+    output: touch("de_{level}/figures/.done")
+    wildcard_constraints: level="gene|transcript"
+    params: hgnc=f"{REF}/hgnc_complete_set.txt"
+    resources: mem_mb=3000
+    conda: "cdna-core"
+    log: "logs/de_report_{level}.log"
+    shell: """
+        python {S}/de_report.py --level {wildcards.level} --samples {input.m} --hgnc {params.hgnc} \
+            --alpha {config[alpha]} --min-lfc {config[de_min_lfc]} > {log} 2>&1"""
+
 rule dtu:
     input: c="tables/transcript_counts_dtu.tsv", m="metadata/samples.tsv"
     output: "dtu/status.tsv"
@@ -355,7 +369,7 @@ rule data_vis:
     input:
         "qc/read_funnel.tsv", "report/qc_data.json", "isoquant/done", "tables/isoform_presence.tsv",
         "tables/equal_depth_summary.tsv", "tables/gene_body_coverage.tsv",
-        "de_gene/status.tsv", "de_transcript/status.tsv", "dtu/status.tsv",
+        "de_gene/figures/.done", "de_transcript/figures/.done", "dtu/status.tsv",
         ["bambu/novel_transcripts.tsv"] if config["run_bambu"] else [],
         expand("variants/{s}.allele_by_isoform.tsv", s=SAMPLES) if config["run_variants"] else [],
         LAST_STAGE,

@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Plotly figures from a data_vis folder (pandas in, interactive HTML out).
 
-Reads   qc/read_funnel.tsv, qc/qc_data.json, isoquant/*.tsv, and bambu/*.txt if present.
+Reads   qc/read_funnel.tsv, qc/qc_data.json, isoquant/*.tsv, and bambu/*.txt if present;
+        de_*/figures/*.png (from de_report.py) are added to the two pages with all figures.
 Writes  figures_all_in_one.html (self-contained, for sharing),
         figures/<name>.html (one per figure, sharing figures/plotly.min.js) and
         figures/index.html (all figures on one page). PNGs too with --png (needs kaleido).
 """
 import argparse
+import base64
 import json
 import re
 from pathlib import Path
@@ -382,6 +384,12 @@ parts = [f"<!DOCTYPE html><html><head><meta charset='utf-8'><title>{a.title}</ti
 for name, cap, fg in FIGS:
     parts.append(f"<div class='f'>{fg.to_html(include_plotlyjs=False, full_html=False, config={'displaylogo': False})}"
                  f"<p>{cap} <a href='{name}.html'>Open alone</a></p></div>")
+DE_PNG = [(lv, p) for lv in ("gene", "transcript") for p in sorted((V / f"de_{lv}/figures").glob("*.png"))]
+for lv, p in DE_PNG:
+    cmp_, fig_ = p.stem.rsplit(".", 1)
+    cap = f"{lv.capitalize()}-level differential expression, {cmp_.replace('_vs_', ' vs ')}: {re.sub('^[0-9]+_', '', fig_).replace('_', ' ')}."
+    parts.append(f"<div class='f'><img src='../de_{lv}/figures/{p.name}' alt='{cap}' style='max-width:100%;max-height:900px;"
+                 f"display:block;margin:auto'><p>{cap}</p></div>")
 parts.append("</main></body></html>")
 (OUT / "index.html").write_text("\n".join(parts))
 # one self-contained file (plotly inlined, no links) for email / sharing: works offline anywhere
@@ -389,6 +397,9 @@ from plotly.offline import get_plotlyjs
 share = "\n".join(parts).replace("<script src='plotly.min.js'></script>",
                                  "<script>" + get_plotlyjs().replace("</script", "<\\/script") + "</script>")
 share = re.sub(r" <a href='[^']+\.html'>Open alone</a>", "", share)
+for lv, p in DE_PNG:
+    share = share.replace(f"src='../de_{lv}/figures/{p.name}'",
+                          f"src='data:image/png;base64,{base64.b64encode(p.read_bytes()).decode()}'")
 (V / "figures_all_in_one.html").write_text(share)
 print("wrote", V / "figures_all_in_one.html")
 print(f"wrote {len(FIGS)} figures to {OUT}" + (f"; skipped (error): {SKIPPED}" if SKIPPED else ""))

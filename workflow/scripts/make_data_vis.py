@@ -36,6 +36,7 @@ COPY = {
 }
 for d in ("de_gene", "de_transcript", "dtu"):   # status + any comparison tables
     COPY[d] = sorted(str(p) for p in R.glob(f"{d}/*.tsv"))
+    COPY[f"{d}/figures"] = sorted(str(p) for e in ("png", "pdf") for p in R.glob(f"{d}/figures/*.{e}"))
 
 copied = {}
 for dest, files in COPY.items():
@@ -91,6 +92,8 @@ readme += f"""
 de_gene/        {status('de_gene')}
 de_transcript/  {status('de_transcript')}
 dtu/            {status('dtu')}
+DE tables: <test>_vs_<ref>.annotated.tsv has gene/transcript names and types next to the statistics
+(positive log2FoldChange = higher in <test>); figures/ holds the plots as PNG and PDF.
 (DE and DTU need a 'condition' column in the samplesheet with >= min_reps samples per group.)
 """
 (V / "README.txt").write_text(readme)

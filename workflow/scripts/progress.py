@@ -156,6 +156,7 @@ def stages():
              f"bambu            {mark('bambu/counts_transcript.txt', 'bambu')}",
              f"count tables     {mark('tables/isoform_presence.tsv', 'tables')}",
              f"DE gene / tx     {mark('de_gene/status.tsv', 'de')} / {mark('de_transcript/status.tsv', 'de')}",
+             f"DE figures       {mark('de_gene/figures/.done', 'de_report')} / {mark('de_transcript/figures/.done', 'de_report')}",
              f"DTU              {mark('dtu/status.tsv', 'dtu')}",
              f"variants         {sum(ok(f'variants/{s}.vcf') for s in smp)}/{len(smp)} called, "
              f"{sum(ok(f'variants/{s}.allele_by_isoform.tsv') for s in smp)}/{len(smp)} by isoform",

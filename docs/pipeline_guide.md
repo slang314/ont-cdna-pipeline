@@ -377,6 +377,15 @@ PyDESeq2 at gene and transcript level, for **every pair** of `condition` levels.
 
 Size factors use `poscounts` (robust to the many zeros of low-input data). Also writes log2 CPM for every sample (`log2_cpm.tsv.gz`).
 
+**Annotated tables and figures: `de_report` (`de_report.py`).** For every tested comparison, at both levels:
+
+- `<test>_vs_<ref>.annotated.tsv` adds gene symbol, full gene name, gene type and chromosome. The transcript table also has the transcript name, known/novel status, structural category, chrM artefact flag, the number of samples it's present in, and the log2FC and adjusted p-value of its **whole gene** in the same comparison.
+- `figures/` holds a volcano plot, MA plot, sample PCA, heatmap (up to 40 features) and per-sample values of the top 12 features. Transcripts also get **transcript change vs whole-gene change**, which picks out transcripts that change while their gene doesn't.
+
+Coloured features have adjusted p < `alpha` and |log2FC| ≥ `de_min_lfc`; this affects the figures only, and the tables list every tested feature. With fewer than 5 significant features the heatmap shows the lowest p-values instead and says so in its title. Novel spliced chrM models stay in the table but are left out of the figures.
+
+Symbols and types come from your GTF. Full names come from the [HGNC](https://www.genenames.org) complete set, downloaded once into `refdir`. Without internet the `description` column is empty and everything else still works; delete that file to refresh the names.
+
 ### 5.16 Differential transcript usage: `dtu` (`run_dtu.R`)
 
 DRIMSeq + stageR (the Love, Soneson & Patro 2018 workflow) for every pair of conditions: does the **proportion** of a gene's isoforms change between groups? Filters: transcripts with ≥ 5 molecules and ≥ 10% of their gene in the smallest group's number of samples; genes with ≥ 10 molecules in every sample; at least 10 genes must pass. stageR controls the error rate at gene level first, then transcript level. Same `condition`/`min_reps` rules as DE.
@@ -395,7 +404,7 @@ Figures are drawn in stages as their data arrives, so you can look at read fates
 | 2 expression | IsoQuant, QC data | molecule length, RNA types, top nuclear genes, detection, sample correlation, IsoQuant discovery |
 | 3 coverage | gene body, equal depth | gene body coverage, detection at equal depth |
 | 4 bambu | bambu novel table | bambu known/novel, top 20 novel transcripts |
-| final | everything (DE, DTU, variants) | refreshed copies and README |
+| final | everything (DE, DTU, variants) | DE figures, refreshed copies and README |
 
 Each stage copies the key tables into `data_vis/` and redraws `qc_report.html` and the plotly figures. One broken figure doesn't stop the others; it's listed as skipped in the log.
 
@@ -552,6 +561,7 @@ Defaults are in `config/config.yaml`. Override them per analysis with `--config 
 | `min_reps` | `3` | Biological samples needed per condition |
 | `min_library` | `10000` | Assigned molecules a sample needs to enter DE (also the floor for equal depth) |
 | `alpha` | `0.05` | Significance threshold |
+| `de_min_lfc` | `1` | Minimum \|log2FC\| to colour and label a feature in the DE figures |
 
 ### Variants and report
 
@@ -618,6 +628,8 @@ OUTDIR/
 8. **IsoQuant transcript discovery**: known vs novel models and the molecules supporting them; chrM artefacts flagged.
 9. **bambu transcripts detected** and 10. **Top 20 novel transcripts (bambu)**.
 
+After these come the differential expression figures, gene level then transcript level (section 5.15). They're also in `data_vis/de_gene/figures/` and `data_vis/de_transcript/figures/` as PNG (300 dpi) and PDF. The heatmap shows features chosen because they differ, so a clean split there is expected; use the PCA to judge whether groups separate.
+
 ### `qc/read_funnel.tsv` (one row per library)
 
 | Column | Meaning |
@@ -663,7 +675,7 @@ IsoQuant's own outputs, including `cdna.gene_grouped_counts.tsv` / `_tpm.tsv` (I
 
 `status.tsv` is always written and says, for each comparison, `tested`, `skipped` or `condition_excluded`/`sample_excluded`, with the reason. For tested comparisons:
 
-- DE: `<test>_vs_<ref>.tsv` (PyDESeq2 results: baseMean, log2FoldChange, lfcSE, stat, pvalue, padj; **positive log2FC = higher in `<test>`**), plus `log2_cpm.tsv.gz`.
+- DE: `<test>_vs_<ref>.tsv` (PyDESeq2 results: baseMean, log2FoldChange, lfcSE, stat, pvalue, padj; **positive log2FC = higher in `<test>`**), the same table with names as `<test>_vs_<ref>.annotated.tsv`, plots in `figures/`, plus `log2_cpm.tsv.gz`.
 - DTU: `<test>_vs_<ref>.tsv` with fitted isoform proportions per sample and stageR-adjusted gene and transcript p-values (transcript p-value is NA when the gene isn't significant).
 
 ### `variants/`
@@ -714,6 +726,7 @@ Points to keep in mind when interpreting:
 | `samplesheet error: ... path not found` | Typo or a doubled prefix in the path (e.g. `/var/lib/minknow/data//var/lib/minknow/data/...`), or the BAMs aren't finished yet. Check with `cut -d, -f2 samples.csv \| tail -n +2 \| xargs ls -lh` |
 | Two libraries' results merged unexpectedly | They share a `library` (merged before dedup) or a `sample` (pooled after). Make names unique, e.g. add `_run1` |
 | No DE/DTU results | No `condition` column, fewer than `min_reps` samples per group, or samples below `min_library`. Read `de_gene/status.tsv` |
+| `description` is empty in the annotated DE tables | The HGNC download failed (see `logs/de_report_gene.log`). Save the file named there into `refdir`, delete `de_*/figures/.done` and run again |
 | Basecalling extremely slow; log says `Unable to parse id '' for GPU device` | dorado can't see the GPU (empty `CUDA_VISIBLE_DEVICES`) and fell back to the CPU. Set `--set device=cuda:0`; check `nvidia-smi` lists a dorado process |
 | Basecalling runs out of GPU memory | `--set dorado_batchsize=64` (try 32–96) |
 | `No usable reads ... most are no_primers_unoriented` | The BAM was trimmed without writing `TS`/`RX` (e.g. MinKNOW trimming on), or the wrong `kit`. Rebasecall from pod5 with `--kit-name SQK-PCB114-24 --trim all` |

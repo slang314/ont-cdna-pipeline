@@ -28,6 +28,7 @@ covariates: ""               # samplesheet columns for the DE design, e.g. "batc
 min_reps: 3                  # biological samples per condition
 min_library: 10000           # assigned molecules for a sample to enter DE
 alpha: 0.05
+de_min_lfc: 1                # |log2FC| for a feature to be coloured/labelled in the DE figures (tables are not filtered)
 report_title: ""             # title on figures; blank = name of the samplesheet's folder
 
 # CPU threads per step. Leave a few cores free when basecalling runs at the same time.

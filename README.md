@@ -9,7 +9,7 @@ It takes raw pod5 files or basecalled BAMs and produces, per biological sample:
 - novel transcript discovery with a second tool (bambu)
 - isoform detection at equal sequencing depth, so samples of different sizes can be compared fairly
 - gene body coverage (5′→3′), RNA type composition, read-length and duplication QC
-- differential expression (PyDESeq2) and differential transcript usage (DRIMSeq + stageR) when groups are defined
+- differential expression (PyDESeq2) at gene and transcript level, with annotated tables and figures (volcano, MA, PCA, heatmap), and differential transcript usage (DRIMSeq + stageR) when groups are defined
 - RNA variants (longcallR) and which isoforms carry each allele
 - an HTML QC report and interactive figures that build up as the run progresses
 

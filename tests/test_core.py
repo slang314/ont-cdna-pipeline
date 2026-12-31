@@ -132,3 +132,47 @@ def test_split_barcodes(tmp_path):
         assert sum(1 for _ in b) == 3
     rows = {l.split("\t")[0]: l.split("\t")[1] for l in list(open(tmp_path / "c.tsv"))[1:]}
     assert rows == {"barcode01": "3", "barcode02": "2", "unclassified": "2"}
+
+
+@pytest.mark.parametrize("level", ["gene", "transcript"])
+@pytest.mark.parametrize("effect", [0, 3])
+def test_de_report(tmp_path, level, effect):
+    """Annotated table keeps every row and value; all figures are drawn, with and without significant features."""
+    import json
+    import subprocess
+    import numpy as np
+    import pandas as pd
+    rng = np.random.default_rng(0)
+    S = [f"P{i}" for i in range(4)] + [f"H{i}" for i in range(4)]
+    n, ids = 80, {"gene": [f"ENSG{i:011d}.1" for i in range(80)], "transcript": [f"ENST{i:011d}.1" for i in range(80)]}
+    ids["transcript"][0], ids["transcript"][1] = "transcript1.chr1.nic", "transcript2.chrM.nnic"
+    (tmp_path / "metadata").mkdir()
+    (tmp_path / "tables").mkdir()
+    json.dump({s: {"condition": "patient" if s[0] == "P" else "healthy"} for s in S}, open(tmp_path / "metadata/samples.json", "w"))
+    for lv in ("gene", "transcript"):
+        d = tmp_path / f"de_{lv}"
+        d.mkdir()
+        idx = pd.Index(ids[lv], name=f"{lv}_id")
+        pd.DataFrame(rng.normal(6, 1, (n, 8)), idx, S).to_csv(d / "log2_cpm.tsv.gz", sep="\t")
+        p = np.linspace(1e-6 if effect else 0.2, 0.9, n)
+        pd.DataFrame({"baseMean": 50.0, "log2FoldChange": rng.normal(0, 0.3, n) + effect * (np.arange(n) < 10), "lfcSE": 1.0,
+                      "stat": 1.0, "pvalue": p, "padj": np.where(np.arange(n) < 10, p / 100 if effect else p, 0.9)}, idx
+                     ).to_csv(d / "patient_vs_healthy.tsv", sep="\t")
+        (d / "status.tsv").write_text("comparison\tstatus\tdetail\npatient_vs_healthy\ttested\tx\n")
+    pd.DataFrame({"gene_id": ids["gene"], "gene_name": [f"G{i}" for i in range(n)], "gene_type": "protein_coding",
+                  "chrom": "chr1"}).to_csv(tmp_path / "tables/gene_counts_annotated.tsv", sep="\t", index=False)
+    pd.DataFrame({"transcript_id": ids["transcript"], "transcript_name": ["", ""] + [f"G{i}-201" for i in range(2, n)],
+                  "gene_id": ids["gene"], "gene_name": [f"G{i}" for i in range(n)], "chrom": "chr1", "status": "known",
+                  "structural_category": "annotated", "flag": ["", "chrM_novel_likely_artefact"] + [""] * (n - 2),
+                  "n_samples_present": 8}).to_csv(tmp_path / "tables/isoform_presence.tsv", sep="\t", index=False)
+    (tmp_path / "hgnc.txt").write_text("symbol\tname\tensembl_gene_id\nG0\tgene zero\tENSG00000000000\n")
+    r = subprocess.run([sys.executable, Path(__file__).parents[1] / "workflow/scripts/de_report.py", "--level", level,
+                        "--samples", "metadata/samples.json", "--hgnc", "hgnc.txt"], cwd=tmp_path, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert "skipped" not in r.stdout, r.stdout
+    d = tmp_path / f"de_{level}"
+    raw = pd.read_csv(d / "patient_vs_healthy.tsv", sep="\t")
+    ann = pd.read_csv(d / "patient_vs_healthy.annotated.tsv", sep="\t")
+    pd.testing.assert_frame_equal(ann[raw.columns], raw)
+    assert ann["gene_name"].notna().all() and ann.loc[0, "description"] == "gene zero"
+    assert len(list((d / "figures").glob("*.png"))) == (5 if level == "gene" else 6)
